@@ -3,3 +3,4 @@ __pycache__/
 .pytest_cache/
 word_report.html
 report_*.html
+.word_history.json

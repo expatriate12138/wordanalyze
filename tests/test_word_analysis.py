@@ -17,6 +17,7 @@ from word_analysis import (  # noqa: E402
     build_line_chart_svg,
     build_y_axis_ticks,
     clean_records,
+    load_history,
     load_words,
     main,
     merge_duplicate_words,
@@ -112,21 +113,63 @@ class WordAnalysisTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             csv_path = Path(tmpdir) / "words.csv"
             report_path = Path(tmpdir) / "word_report.html"
+            history_path = Path(tmpdir) / "word_history.json"
             csv_path.write_text(csv_content, encoding="utf-8")
 
             output = io.StringIO()
             with redirect_stdout(output):
-                result = run(csv_path, report_path)
+                result = run(csv_path, report_path, history_path)
 
             self.assertEqual(result.total_count, 7)
             self.assertEqual(result.mastered_count, 4)
             self.assertEqual(result.unmastered_count, 3)
             self.assertTrue(report_path.exists())
+            self.assertTrue(history_path.exists())
             report = report_path.read_text(encoding="utf-8")
             self.assertIn("单词背诵分析报告", report)
             self.assertIn("absorb", report)
             self.assertIn("重点复习", report)
             self.assertIn("总背诵单词数：7", output.getvalue())
+            self.assertIn("历史记录已更新", output.getvalue())
+
+    def test_run_merges_previous_input_from_history(self):
+        first_csv = "\n".join(
+            [
+                "单词,词性,释义,背诵日期,是否掌握",
+                "ability,名词,能力,2024-09-01,是",
+                "absorb,动词,吸收,2024-09-02,否",
+            ]
+        )
+        second_csv = "\n".join(
+            [
+                "单词,词性,释义,背诵日期,是否掌握",
+                "abstract,形容词,抽象的,2024-09-03,no",
+                "absorb,动词,理解,2024-09-04,yes",
+            ]
+        )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            first_path = Path(tmpdir) / "first.csv"
+            second_path = Path(tmpdir) / "second.csv"
+            report_path = Path(tmpdir) / "report.html"
+            history_path = Path(tmpdir) / "word_history.json"
+            first_path.write_text(first_csv, encoding="utf-8")
+            second_path.write_text(second_csv, encoding="utf-8")
+
+            with redirect_stdout(io.StringIO()):
+                first_result = run(first_path, report_path, history_path)
+                second_result = run(second_path, report_path, history_path)
+
+            self.assertEqual(first_result.total_count, 2)
+            self.assertEqual(second_result.total_count, 3)
+            self.assertEqual(second_result.mastered_count, 2)
+            self.assertEqual(second_result.unmastered_count, 1)
+
+            history_records = load_history(history_path)
+            absorb = next(record for record in history_records if record.normalized_word == "absorb")
+            self.assertEqual(absorb.meanings, ["吸收", "理解"])
+            self.assertEqual([day.isoformat() for day in absorb.review_dates], ["2024-09-02", "2024-09-04"])
+            self.assertIs(absorb.mastered, True)
 
     def test_load_words_rejects_missing_columns(self):
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -190,6 +233,7 @@ class WordAnalysisTest(unittest.TestCase):
                         str(csv_path),
                         "-o",
                         str(report_path),
+                        "--no-history",
                     ],
                     cwd=ROOT,
                     text=True,

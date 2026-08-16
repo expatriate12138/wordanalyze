@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import csv
 import html
+import json
 import math
 import sys
 from collections import Counter, defaultdict
@@ -18,6 +19,7 @@ from typing import Iterable
 REQUIRED_COLUMNS = {"单词", "词性", "背诵日期", "是否掌握"}
 MASTERED_VALUES = {"是", "yes", "y", "1", "true", "掌握", "已掌握"}
 UNMASTERED_VALUES = {"否", "no", "n", "0", "false", "未掌握", "未", ""}
+DEFAULT_HISTORY_PATH = ".word_history.json"
 
 
 @dataclass
@@ -183,6 +185,113 @@ def merge_duplicate_words(records: list[WordRecord]) -> list[WordRecord]:
     return list(merged.values())
 
 
+def load_history(history_path: str | Path) -> list[WordRecord]:
+    path = Path(history_path)
+    if not path.exists():
+        return []
+    if not path.is_file():
+        raise ValueError(f"历史记录路径不是文件：{path}")
+
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"历史记录文件格式错误：{path}") from exc
+
+    if not isinstance(data, list):
+        raise ValueError(f"历史记录文件格式错误：{path}")
+
+    records: list[WordRecord] = []
+    for index, item in enumerate(data, start=1):
+        if not isinstance(item, dict):
+            raise ValueError(f"历史记录第 {index} 条格式错误")
+
+        word = str(item.get("word", "")).strip()
+        if not word:
+            continue
+
+        raw_review_dates = item.get("review_dates", [])
+        if not isinstance(raw_review_dates, list):
+            raw_review_dates = []
+        review_dates = [
+            parsed
+            for value in raw_review_dates
+            if isinstance(value, str)
+            for parsed in [parse_review_date(value)]
+            if parsed is not None
+        ]
+        if not review_dates and isinstance(item.get("first_review_date"), str):
+            first_review_date = parse_review_date(item["first_review_date"])
+            if first_review_date is not None:
+                review_dates.append(first_review_date)
+        review_dates = sorted(set(review_dates))
+        first_review_date = review_dates[0] if review_dates else None
+
+        raw_parts_of_speech = item.get("parts_of_speech", [])
+        if not isinstance(raw_parts_of_speech, list):
+            raw_parts_of_speech = []
+        parts_of_speech = [
+            str(value).strip()
+            for value in raw_parts_of_speech
+            if str(value).strip()
+        ] or ["未知词性"]
+        raw_meanings = item.get("meanings", [])
+        if not isinstance(raw_meanings, list):
+            raw_meanings = []
+        meanings = [
+            str(value).strip()
+            for value in raw_meanings
+            if str(value).strip()
+        ] or ["-"]
+        raw_row_numbers = item.get("row_numbers", [])
+        if not isinstance(raw_row_numbers, list):
+            raw_row_numbers = []
+        row_numbers = [
+            row_number
+            for value in raw_row_numbers
+            if isinstance(value, int) or str(value).isdigit()
+            for row_number in [int(value)]
+        ]
+        raw_mastered = item.get("mastered", False)
+        mastered = parse_mastered(raw_mastered) if isinstance(raw_mastered, str) else bool(raw_mastered)
+
+        records.append(
+            WordRecord(
+                word=word,
+                normalized_word=normalize_word(str(item.get("normalized_word", word))),
+                parts_of_speech=parts_of_speech,
+                meanings=meanings,
+                first_review_date=first_review_date,
+                review_dates=review_dates,
+                mastered=bool(mastered),
+                row_numbers=row_numbers,
+            )
+        )
+
+    return merge_duplicate_words(records)
+
+
+def save_history(records: list[WordRecord], history_path: str | Path) -> None:
+    path = Path(history_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    data = [
+        {
+            "word": record.word,
+            "normalized_word": record.normalized_word,
+            "parts_of_speech": record.parts_of_speech,
+            "meanings": record.meanings,
+            "first_review_date": format_date(record.first_review_date),
+            "review_dates": [day.isoformat() for day in record.review_dates],
+            "mastered": record.mastered,
+            "row_numbers": record.row_numbers,
+        }
+        for record in sorted(records, key=lambda item: item.normalized_word)
+    ]
+    path.write_text(
+        json.dumps(data, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+
+
 def analyze(records: list[WordRecord]) -> AnalysisResult:
     total_count = len(records)
     mastered_count = sum(1 for record in records if record.mastered)
@@ -249,7 +358,12 @@ def generate_suggestions(unmastered_by_pos: dict[str, list[WordRecord]]) -> list
     return suggestions
 
 
-def print_summary(result: AnalysisResult, warnings: list[str], report_path: str | Path) -> None:
+def print_summary(
+    result: AnalysisResult,
+    warnings: list[str],
+    report_path: str | Path,
+    history_path: str | Path | None = None,
+) -> None:
     print("单词背诵分析结果")
     print(f"总背诵单词数：{result.total_count}")
     print(f"已掌握数：{result.mastered_count}")
@@ -273,6 +387,8 @@ def print_summary(result: AnalysisResult, warnings: list[str], report_path: str 
 
     print()
     print(f"报告已生成：{report_path}")
+    if history_path is not None:
+        print(f"历史记录已更新：{history_path}")
 
 
 def generate_html_report(result: AnalysisResult, output_path: str | Path = "word_report.html") -> None:
@@ -466,13 +582,23 @@ def format_date(value: date | None) -> str:
     return value.isoformat() if value else "-"
 
 
-def run(csv_path: str | Path, output_path: str | Path = "word_report.html") -> AnalysisResult:
+def run(
+    csv_path: str | Path,
+    output_path: str | Path = "word_report.html",
+    history_path: str | Path | None = DEFAULT_HISTORY_PATH,
+) -> AnalysisResult:
     raw_records = load_words(csv_path)
     cleaned_records, warnings = clean_records(raw_records)
-    merged_records = merge_duplicate_words(cleaned_records)
+    if history_path is None:
+        merged_records = merge_duplicate_words(cleaned_records)
+    else:
+        history_records = load_history(history_path)
+        merged_records = merge_duplicate_words([*history_records, *cleaned_records])
+        save_history(merged_records, history_path)
+
     result = analyze(merged_records)
     generate_html_report(result, output_path)
-    print_summary(result, warnings, output_path)
+    print_summary(result, warnings, output_path, history_path)
     return result
 
 
@@ -485,13 +611,24 @@ def parse_args(argv: Iterable[str]) -> argparse.Namespace:
         default="word_report.html",
         help="HTML 报告输出路径，默认 word_report.html",
     )
+    parser.add_argument(
+        "--history",
+        default=DEFAULT_HISTORY_PATH,
+        help=f"历史记录 JSON 路径，默认 {DEFAULT_HISTORY_PATH}",
+    )
+    parser.add_argument(
+        "--no-history",
+        action="store_true",
+        help="仅分析本次 CSV，不读取或更新历史记录",
+    )
     return parser.parse_args(list(argv))
 
 
 def main(argv: Iterable[str] | None = None) -> int:
     args = parse_args(sys.argv[1:] if argv is None else argv)
     try:
-        run(args.csv_path, args.output)
+        history_path = None if args.no_history else args.history
+        run(args.csv_path, args.output, history_path)
     except (FileNotFoundError, ValueError, OSError) as exc:
         print(f"错误：{exc}", file=sys.stderr)
         return 1
